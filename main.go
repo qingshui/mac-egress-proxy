@@ -3,11 +3,52 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 )
+
+func resolveTokenFlag(tokenFlag, tokenFileFlag string) (string, error) {
+	tok := tokenFlag
+	if tok == "" && tokenFileFlag != "" {
+		b, err := os.ReadFile(tokenFileFlag)
+		if err != nil {
+			return "", fmt.Errorf("read -token-file %q: %w", tokenFileFlag, err)
+		}
+		tok = strings.TrimSpace(string(b))
+	}
+	if tok == "" {
+		tok = strings.TrimSpace(os.Getenv("MEP_TOKEN"))
+	}
+	if tok == "" {
+		return "", errors.New("缺少 token：请通过 -token-file、MEP_TOKEN 环境变量或 -token 指定")
+	}
+	if strings.ContainsAny(tok, " \t\r\n") {
+		return "", errors.New("token 不能包含空白或换行符")
+	}
+	return tok, nil
+}
+
+func resolveProxyAuth(authFlag string) (string, error) {
+	auth := authFlag
+	if auth == "" {
+		auth = os.Getenv("MEP_PROXY_AUTH")
+	}
+	if auth == "" {
+		return "", nil
+	}
+	if !strings.Contains(auth, ":") {
+		return "", errors.New("-proxy-auth 格式错误，应为 user:pass")
+	}
+	return auth, nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -16,42 +57,125 @@ func main() {
 	}
 	sub := os.Args[1]
 	args := os.Args[2:]
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	switch sub {
 	case "server":
 		fs := flag.NewFlagSet("server", flag.ExitOnError)
-		proxyListen := fs.String("proxy-listen", ":8890", "HTTP 代理监听地址（给内部访问）")
-		tunnelListen := fs.String("tunnel-listen", ":8892", "隧道监听地址（Mac 客户端拨号进来）")
-		token := fs.String("token", "", "隧道握手 token（与客户端一致）")
+		proxyListen := fs.String("proxy-listen", "127.0.0.1:8890", "HTTP 代理监听地址（默认仅监听本机；跨机访问请指定 :8890 并建议配 -proxy-auth）")
+		tunnelListen := fs.String("tunnel-listen", ":8892", "隧道监听地址（客户端拨号进来）")
+		token := fs.String("token", "", "隧道握手 token（不推荐命令行直接传，优先用 -token-file 或 MEP_TOKEN）")
+		tokenFile := fs.String("token-file", "", "从文件读取隧道握手 token（避免在 ps 命令行暴露）")
+		proxyAuth := fs.String("proxy-auth", "", "可选 HTTP 代理 Basic 鉴权 user:pass（也支持 MEP_PROXY_AUTH 环境变量）")
+		dialTimeout := fs.Int("dial-timeout", 20, "等待客户端拨号目标的超时（秒）")
+		sessionPolicy := fs.String("session-policy", "replace", "已有客户端在线时新连接策略：replace（替换旧会话）或 reject（拒绝新连接）")
+		tlsCert := fs.String("tls-cert", "", "可选隧道 TLS 证书路径（与 -tls-key 配合启用 TLS）")
+		tlsKey := fs.String("tls-key", "", "可选隧道 TLS 私钥路径")
+		tlsSelfSigned := fs.Bool("tls-self-signed", false, "可选：内存中自动生成自签 TLS 证书（启动日志打印 SHA-256 指纹供客户端 -tls-pin）")
 		_ = fs.Parse(args)
-		if *token == "" {
-			fmt.Fprintln(os.Stderr, "server: -token 必填")
+
+		tok, err := resolveTokenFlag(*token, *tokenFile)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "server:", err)
 			os.Exit(2)
 		}
-		if err := runServer(*proxyListen, *tunnelListen, *token); err != nil {
+		if *dialTimeout <= 0 {
+			fmt.Fprintln(os.Stderr, "server: -dial-timeout 必须大于 0")
+			os.Exit(2)
+		}
+		auth, err := resolveProxyAuth(*proxyAuth)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "server:", err)
+			os.Exit(2)
+		}
+		tlsCfg, fp, err := buildServerTLSConfig(serverTLSOptions{
+			CertFile:   *tlsCert,
+			KeyFile:    *tlsKey,
+			SelfSigned: *tlsSelfSigned,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "server:", err)
+			os.Exit(2)
+		}
+		if tlsCfg != nil && fp != "" {
+			log.Printf("tunnel TLS enabled (cert sha256 pin: %s)", fp)
+		}
+
+		cfg := ServerConfig{
+			ProxyListen:   *proxyListen,
+			TunnelListen:  *tunnelListen,
+			Token:         tok,
+			ProxyAuth:     auth,
+			DialTimeout:   time.Duration(*dialTimeout) * time.Second,
+			SessionPolicy: *sessionPolicy,
+			TLSConfig:     tlsCfg,
+		}
+		if err := runServer(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "server error:", err)
 			os.Exit(1)
 		}
+
 	case "client":
 		fs := flag.NewFlagSet("client", flag.ExitOnError)
 		server := fs.String("server", "", "服务器隧道地址 host:port")
-		token := fs.String("token", "", "隧道握手 token（与服务端一致）")
+		token := fs.String("token", "", "隧道握手 token（不推荐命令行直接传，优先用 -token-file 或 MEP_TOKEN）")
+		tokenFile := fs.String("token-file", "", "从文件读取隧道握手 token（避免在 ps 命令行暴露）")
 		dialTimeout := fs.Int("dial-timeout", 10, "拨号目标主机超时（秒）")
-		upstream := fs.String("upstream", "", "可选上游代理 URL（http:// 或 https://，如 http://proxy.example.com:8080）；不配=用本机网络")
+		maxStreams := fs.Int("max-streams", defaultMaxStreams, "最大并发代理流数量（<=0 不限制）")
+		allowLoopback := fs.Bool("allow-loopback", false, "允许代理访问客户端本机回环/链路本地地址（默认禁止防 SSRF）")
+		upstream := fs.String("upstream", "", "可选上游代理 URL（http:// 或 https://，支持 user:pass@host[:port]）；不配=用本机网络")
 		upstreamInsecure := fs.Bool("upstream-insecure", false, "上游为 https 时跳过代理证书校验（IP 访问自签/域名证书时用）")
+		tlsEnabled := fs.Bool("tls", false, "启用隧道 TLS 加密（需服务端也启用 TLS）")
+		tlsCA := fs.String("tls-ca", "", "可选隧道 TLS 自定义 CA 证书路径")
+		tlsServerName := fs.String("tls-server-name", "", "可选隧道 TLS 校验的 SNI/域名")
+		tlsPin := fs.String("tls-pin", "", "可选隧道 TLS 服务端证书 SHA-256 指纹（配对服务端 -tls-self-signed）")
+		tlsInsecure := fs.Bool("tls-insecure", false, "隧道 TLS 跳过证书校验（仅测试用，生产请用 -tls-ca 或 -tls-pin）")
 		_ = fs.Parse(args)
-		if *server == "" || *token == "" {
-			fmt.Fprintln(os.Stderr, "client: -server 和 -token 必填")
+
+		if *server == "" {
+			fmt.Fprintln(os.Stderr, "client: -server 必填")
 			os.Exit(2)
 		}
-		dial, err := parseUpstream(*upstream, *upstreamInsecure, time.Duration(*dialTimeout)*time.Second)
+		tok, err := resolveTokenFlag(*token, *tokenFile)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "client:", err)
 			os.Exit(2)
 		}
-		if err := runClient(*server, *token, dial); err != nil {
+		if *dialTimeout <= 0 {
+			fmt.Fprintln(os.Stderr, "client: -dial-timeout 必须大于 0")
+			os.Exit(2)
+		}
+		dial, err := parseUpstream(*upstream, *upstreamInsecure, time.Duration(*dialTimeout)*time.Second, *allowLoopback)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "client:", err)
+			os.Exit(2)
+		}
+		tlsCfg, err := buildClientTLSConfig(*server, clientTLSOptions{
+			Enabled:    *tlsEnabled,
+			CAFile:     *tlsCA,
+			ServerName: *tlsServerName,
+			PinSHA256:  *tlsPin,
+			Insecure:   *tlsInsecure,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "client:", err)
+			os.Exit(2)
+		}
+
+		cfg := ClientConfig{
+			Server:     *server,
+			Token:      tok,
+			Dial:       dial,
+			MaxStreams: *maxStreams,
+			TLSConfig:  tlsCfg,
+		}
+		if err := runClient(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "client error:", err)
 			os.Exit(1)
 		}
+
 	default:
 		usage()
 		os.Exit(2)
@@ -60,8 +184,12 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `用法:
-  mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 -token TOKEN
-  mac-egress-proxy client -server HOST:8892 -token TOKEN [-upstream URL] [-upstream-insecure]
-    -upstream 例: http://proxy.example.com:8080  或  https://proxy.example.com:8443
-    （不配 -upstream = 直接用本机网络拨号）`)
+  mac-egress-proxy server [-proxy-listen 127.0.0.1:8890] [-tunnel-listen :8892] (-token-file FILE | -token TOKEN | MEP_TOKEN=...)
+    可选: [-proxy-auth user:pass] [-dial-timeout 20] [-session-policy replace|reject]
+          [-tls-cert FILE -tls-key FILE | -tls-self-signed]
+
+  mac-egress-proxy client -server HOST:8892 (-token-file FILE | -token TOKEN | MEP_TOKEN=...)
+    可选: [-dial-timeout 10] [-max-streams 512] [-allow-loopback]
+          [-upstream http(s)://[user:pass@]host[:port]] [-upstream-insecure]
+          [-tls] [-tls-ca FILE] [-tls-server-name NAME] [-tls-pin SHA256] [-tls-insecure]`)
 }

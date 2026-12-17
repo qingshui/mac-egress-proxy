@@ -2,32 +2,94 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/hashicorp/yamux"
 )
 
-// sessionHolder 保存当前客户端 tunnel session（新连接替换旧连接）。
-type sessionHolder struct {
-	mu   sync.Mutex
-	sess *yamux.Session
+// ServerConfig 服务端运行参数。
+type ServerConfig struct {
+	ProxyListen   string
+	TunnelListen  string
+	Token         string
+	ProxyAuth     string // 可选 "user:pass"，非空时强制 Proxy-Authorization Basic 鉴权
+	DialTimeout   time.Duration
+	SessionPolicy string      // "replace"（默认）或 "reject"
+	TLSConfig     *tls.Config // 可选，非 nil 时在隧道端口启用 TLS
 }
 
-func (h *sessionHolder) set(s *yamux.Session) {
+// sessionHolder 保存当前客户端 tunnel session，并提供生命周期与替换追踪。
+type sessionHolder struct {
+	mu            sync.Mutex
+	sess          *yamux.Session
+	id            uint64
+	remoteAddr    string
+	connectedAt   time.Time
+	lastReplaceAt time.Time
+	rapidReplaces int
+}
+
+func (h *sessionHolder) set(s *yamux.Session, remoteAddr, policy string) (id uint64, accepted bool) {
+	now := time.Now()
 	h.mu.Lock()
 	old := h.sess
+	oldID := h.id
+	oldAddr := h.remoteAddr
+	oldActive := old != nil && !old.IsClosed()
+
+	if policy == "reject" && oldActive {
+		h.mu.Unlock()
+		return 0, false
+	}
+
+	h.id++
+	id = h.id
 	h.sess = s
+	h.remoteAddr = remoteAddr
+	h.connectedAt = now
+
+	var warnRapid bool
+	if oldActive {
+		if !h.lastReplaceAt.IsZero() && now.Sub(h.lastReplaceAt) < 15*time.Second {
+			h.rapidReplaces++
+		} else {
+			h.rapidReplaces = 1
+		}
+		h.lastReplaceAt = now
+		warnRapid = h.rapidReplaces >= 3
+	}
 	h.mu.Unlock()
+
 	if old != nil && old != s {
+		if oldActive {
+			log.Printf("replacing active client session #%d (%s) with #%d (%s)", oldID, oldAddr, id, remoteAddr)
+			if warnRapid {
+				log.Printf("WARNING: client sessions are replacing each other rapidly (%d times in <15s); check for duplicate client instances or use -session-policy reject", h.rapidReplaces)
+			}
+		}
+		_ = old.GoAway()
 		_ = old.Close()
 	}
+	return id, true
+}
+
+func (h *sessionHolder) clearIfMatch(s *yamux.Session) {
+	h.mu.Lock()
+	if h.sess == s {
+		h.sess = nil
+	}
+	h.mu.Unlock()
 }
 
 func (h *sessionHolder) get() *yamux.Session {
@@ -39,8 +101,92 @@ func (h *sessionHolder) get() *yamux.Session {
 	return h.sess
 }
 
-// dialViaTunnel 通过当前 client 隧道拨号到 target（host:port）。
-func dialViaTunnel(h *sessionHolder, target string) (*yamux.Stream, error) {
+func (h *sessionHolder) closeAll() {
+	h.mu.Lock()
+	s := h.sess
+	h.sess = nil
+	h.mu.Unlock()
+	if s != nil {
+		_ = s.GoAway()
+		_ = s.Close()
+	}
+}
+
+// authRateLimiter 按源 IP 限制隧道握手爆破。
+type authRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*authFailEntry
+}
+
+type authFailEntry struct {
+	fails      int
+	blockedTil time.Time
+	lastSeen   time.Time
+}
+
+func newAuthRateLimiter() *authRateLimiter {
+	return &authRateLimiter{entries: make(map[string]*authFailEntry)}
+}
+
+func (l *authRateLimiter) allow(ip string) (bool, time.Duration) {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[ip]
+	if !ok {
+		return true, 0
+	}
+	if now.Before(e.blockedTil) {
+		return false, time.Until(e.blockedTil)
+	}
+	return true, 0
+}
+
+func (l *authRateLimiter) recordFailure(ip string) {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.entries) > 1024 {
+		for k, v := range l.entries {
+			if now.Sub(v.lastSeen) > 10*time.Minute {
+				delete(l.entries, k)
+			}
+		}
+	}
+	e, ok := l.entries[ip]
+	if !ok {
+		e = &authFailEntry{}
+		l.entries[ip] = e
+	}
+	if now.Sub(e.lastSeen) > 5*time.Minute {
+		e.fails = 0
+	}
+	e.fails++
+	e.lastSeen = now
+	if e.fails >= 5 {
+		shift := e.fails - 5
+		if shift > 4 {
+			shift = 4
+		}
+		ban := (5 * time.Second) << shift // 5s, 10s, 20s, 40s, 80s(上限60s)
+		if ban > 60*time.Second {
+			ban = 60 * time.Second
+		}
+		e.blockedTil = now.Add(ban)
+	}
+}
+
+func (l *authRateLimiter) recordSuccess(ip string) {
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+// dialViaTunnel 通过当前 client 隧道拨号到 target（host:port），支持 ctx 取消。
+func dialViaTunnel(ctx context.Context, h *sessionHolder, target string, timeout time.Duration) (*yamux.Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sess := h.get()
 	if sess == nil {
 		return nil, errors.New("no client connected")
@@ -49,86 +195,249 @@ func dialViaTunnel(h *sessionHolder, target string) (*yamux.Stream, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open stream: %w", err)
 	}
-	if err := streamDial(st, target, 20*time.Second); err != nil {
+	if err := streamDial(ctx, st, target, timeout); err != nil {
 		_ = st.Close()
 		return nil, err
 	}
 	return st, nil
 }
 
-// connWithReader 把 bufio.Reader 里可能残余的数据接在连接前面（CONNECT hijack 后）。
-type connWithReader struct {
-	net.Conn
-	r io.Reader
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
-func (c *connWithReader) Read(p []byte) (int, error) { return c.r.Read(p) }
-
-func runServer(proxyListen, tunnelListen, token string) error {
-	holder := &sessionHolder{}
-
-	// ---- 隧道监听 ----
-	tln, err := net.Listen("tcp", tunnelListen)
-	if err != nil {
-		return fmt.Errorf("listen tunnel %s: %w", tunnelListen, err)
+func runServer(ctx context.Context, cfg ServerConfig) error {
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 20 * time.Second
 	}
-	log.Printf("tunnel listening on %s", tunnelListen)
+	if cfg.SessionPolicy == "" {
+		cfg.SessionPolicy = "replace"
+	}
+	if cfg.SessionPolicy != "replace" && cfg.SessionPolicy != "reject" {
+		return fmt.Errorf("invalid -session-policy %q (want replace or reject)", cfg.SessionPolicy)
+	}
+
+	rawTunnelLn, err := net.Listen("tcp", cfg.TunnelListen)
+	if err != nil {
+		return fmt.Errorf("listen tunnel %s: %w", cfg.TunnelListen, err)
+	}
+	proxyLn, err := net.Listen("tcp", cfg.ProxyListen)
+	if err != nil {
+		_ = rawTunnelLn.Close()
+		return fmt.Errorf("listen proxy %s: %w", cfg.ProxyListen, err)
+	}
+	return runServerWithListeners(ctx, cfg, proxyLn, rawTunnelLn)
+}
+
+func runServerWithListeners(ctx context.Context, cfg ServerConfig, proxyLn, rawTunnelLn net.Listener) error {
+	if cfg.DialTimeout <= 0 {
+		cfg.DialTimeout = 20 * time.Second
+	}
+	if cfg.SessionPolicy == "" {
+		cfg.SessionPolicy = "replace"
+	}
+
+	var expectedProxyAuth string
+	if cfg.ProxyAuth != "" {
+		expectedProxyAuth = "Basic " + base64.StdEncoding.EncodeToString([]byte(cfg.ProxyAuth))
+	} else if !isLoopbackListenAddr(proxyLn.Addr().String()) {
+		log.Printf("WARNING: http proxy listening on non-loopback address %s WITHOUT -proxy-auth; any reachable host can use this proxy", proxyLn.Addr())
+	}
+
+	tln := rawTunnelLn
+	if cfg.TLSConfig != nil {
+		tln = tls.NewListener(rawTunnelLn, cfg.TLSConfig)
+	}
+	defer tln.Close()
+
+	holder := &sessionHolder{}
+	defer holder.closeAll()
+
+	limiter := newAuthRateLimiter()
+	handshakeSem := make(chan struct{}, 64)
+
+	tlsLabel := "plain TCP"
+	if cfg.TLSConfig != nil {
+		tlsLabel = "TLS"
+	}
+	log.Printf("tunnel listening on %s (%s, session-policy: %s)", tln.Addr(), tlsLabel, cfg.SessionPolicy)
+
+	// ---- 隧道 Accept 循环（临时错误退避重试，绝不静默死亡）----
 	go func() {
+		retryDelay := 50 * time.Millisecond
 		for {
 			c, err := tln.Accept()
 			if err != nil {
-				log.Printf("tunnel accept: %v", err)
-				return
+				if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+					return
+				}
+				log.Printf("tunnel accept error: %v (retrying in %s)", err, retryDelay)
+				timer := time.NewTimer(retryDelay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				retryDelay *= 2
+				if retryDelay > time.Second {
+					retryDelay = time.Second
+				}
+				continue
 			}
+			retryDelay = 50 * time.Millisecond
+
+			select {
+			case handshakeSem <- struct{}{}:
+			default:
+				log.Printf("tunnel handshake rejected from %s: too many concurrent handshakes", c.RemoteAddr())
+				_ = c.Close()
+				continue
+			}
+
 			go func(c net.Conn) {
-				if err := tunnelHandshakeServer(c, token); err != nil {
-					log.Printf("tunnel handshake from %s: %v", c.RemoteAddr(), err)
+				defer func() { <-handshakeSem }()
+				remote := c.RemoteAddr().String()
+				ip, _, _ := net.SplitHostPort(remote)
+				if ip == "" {
+					ip = remote
+				}
+				if ok, wait := limiter.allow(ip); !ok {
+					log.Printf("tunnel handshake rate-limited from %s (retry after %s)", remote, wait.Round(time.Second))
 					_ = c.Close()
 					return
 				}
+				if err := tunnelHandshakeServer(c, cfg.Token); err != nil {
+					limiter.recordFailure(ip)
+					log.Printf("tunnel handshake from %s: %v", remote, err)
+					_ = c.Close()
+					return
+				}
+				limiter.recordSuccess(ip)
+
 				sess, err := yamux.Server(c, newYamuxConfig())
 				if err != nil {
-					log.Printf("yamux server: %v", err)
+					log.Printf("yamux server (%s): %v", remote, err)
 					_ = c.Close()
 					return
 				}
-				log.Printf("client connected from %s (yamux session ready)", c.RemoteAddr())
-				holder.set(sess)
+				id, accepted := holder.set(sess, remote, cfg.SessionPolicy)
+				if !accepted {
+					log.Printf("client from %s rejected: an active session already exists (-session-policy reject)", remote)
+					_ = sess.Close()
+					return
+				}
+				log.Printf("client session #%d connected from %s (yamux session ready)", id, remote)
+				go func(id uint64, s *yamux.Session, addr string) {
+					<-s.CloseChan()
+					holder.clearIfMatch(s)
+					log.Printf("client session #%d disconnected (%s)", id, addr)
+				}(id, sess, remote)
 			}(c)
 		}
 	}()
 
 	// ---- HTTP 代理 ----
 	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialViaTunnel(holder, addr)
+		DisableKeepAlives:     true,
+		DisableCompression:    true, // 透明代理，避免自动 gzip 解压篡改 Content-Length/Content-Encoding
+		ResponseHeaderTimeout: 60 * time.Second,
+		DialContext: func(reqCtx context.Context, network, addr string) (net.Conn, error) {
+			return dialViaTunnel(reqCtx, holder, addr, cfg.DialTimeout)
 		},
 	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if expectedProxyAuth != "" && !checkProxyAuth(r, expectedProxyAuth) {
+			w.Header().Set("Proxy-Authenticate", `Basic realm="mac-egress-proxy"`)
+			http.Error(w, "407 Proxy Authentication Required", http.StatusProxyAuthRequired)
+			return
+		}
 		if r.Method == http.MethodConnect {
-			serveConnect(w, r, holder)
+			serveConnect(w, r, holder, cfg.DialTimeout)
 			return
 		}
 		serveHTTP(w, r, transport)
 	})
 
 	srv := &http.Server{
-		Addr:    proxyListen,
-		Handler: handler,
+		Handler:           handler,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
-	log.Printf("http proxy listening on %s", proxyListen)
-	return srv.ListenAndServe()
+
+	// 监听优雅关闭信号
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		log.Printf("shutting down server...")
+		_ = tln.Close()
+		holder.closeAll()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+	}()
+
+	log.Printf("http proxy listening on %s", proxyLn.Addr())
+	err := srv.Serve(proxyLn)
+	if errors.Is(err, http.ErrServerClosed) {
+		<-shutdownDone
+		return nil
+	}
+	return err
+}
+
+func checkProxyAuth(r *http.Request, expected string) bool {
+	got := r.Header.Get("Proxy-Authorization")
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+// normalizeConnectTarget 解析 CONNECT 目标，正确处理 IPv4、域名与带/不带端口的 IPv6（如 [::1]）。
+func normalizeConnectTarget(host string) (string, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", errors.New("empty CONNECT host")
+	}
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		if h == "" || p == "" {
+			return "", fmt.Errorf("invalid CONNECT host %q", host)
+		}
+		target := net.JoinHostPort(h, p)
+		return target, validateTarget(target)
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	target := net.JoinHostPort(host, "443")
+	return target, validateTarget(target)
 }
 
 // serveConnect 处理 CONNECT（HTTPS 或其他 TCP 隧道）。
-func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder) {
-	target := r.Host
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		target = net.JoinHostPort(target, "443")
+func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder, dialTimeout time.Duration) {
+	target, err := normalizeConnectTarget(r.Host)
+	if err != nil {
+		http.Error(w, "400 Bad Request: "+err.Error(), http.StatusBadRequest)
+		return
 	}
-	stream, err := dialViaTunnel(holder, target)
+	stream, err := dialViaTunnel(r.Context(), holder, target, dialTimeout)
 	if err != nil {
 		log.Printf("CONNECT %s: %v", target, err)
 		http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
@@ -145,26 +454,67 @@ func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder)
 		_ = stream.Close()
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		_ = conn.Close()
 		_ = stream.Close()
 		return
 	}
-	// rw.Reader 可能已缓冲了客户端在 CONNECT 之后立刻发出的字节
-	clientConn := &connWithReader{Conn: conn, r: rw.Reader}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	// 仅在 bufio.Reader 确实预读了数据时才包装，避免无谓拷贝并保留底层 TCPConn 能力
+	var clientConn io.ReadWriteCloser = conn
+	if rw.Reader.Buffered() > 0 {
+		clientConn = &connWithReader{Conn: conn, r: rw.Reader}
+	}
 	pipeBoth(clientConn, stream)
 }
 
-// serveHTTP 处理普通 HTTP 代理请求（绝对 URI）。
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+// removeHopByHopHeaders 按 RFC 9110 删除逐跳头及 Connection 头里列出的自定义头。
+func removeHopByHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, f := range strings.Split(v, ",") {
+			if name := strings.TrimSpace(f); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
+}
+
+// serveHTTP 处理普通 HTTP 代理请求（要求绝对 URI）。
 func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport) {
+	if r.URL.Host == "" {
+		http.Error(w, "400 Bad Request: this is an HTTP proxy; use absolute URI or CONNECT", http.StatusBadRequest)
+		return
+	}
+	if r.URL.Scheme != "" && r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+		http.Error(w, "400 Bad Request: unsupported URL scheme "+r.URL.Scheme, http.StatusBadRequest)
+		return
+	}
+
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
-	out.Header.Del("Proxy-Connection")
-	out.Header.Del("Proxy-Authenticate")
+	removeHopByHopHeaders(out.Header)
 	out.Header.Set("Connection", "close")
 	if out.URL.Scheme == "" {
 		out.URL.Scheme = "http"
 	}
+
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
 		log.Printf("HTTP %s %s: %v", r.Method, r.URL, err)
@@ -172,14 +522,58 @@ func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport
 		return
 	}
 	defer resp.Body.Close()
-	for k, vs := range resp.Header {
-		if k == "Connection" || k == "Keep-Alive" || k == "Transfer-Encoding" {
-			continue
-		}
+
+	respHeaders := resp.Header.Clone()
+	removeHopByHopHeaders(respHeaders)
+	for k, vs := range respHeaders {
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
+	// 若上游响应声明了 Trailer，提前注册到响应头
+	for k := range resp.Trailer {
+		w.Header().Add("Trailer", k)
+	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+
+	if shouldStreamFlush(resp) {
+		copyWithFlush(w, resp.Body)
+	} else {
+		_, _ = io.Copy(w, resp.Body)
+	}
+
+	for k, vs := range resp.Trailer {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+}
+
+func shouldStreamFlush(resp *http.Response) bool {
+	if resp.ContentLength < 0 {
+		return true
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	return strings.Contains(ct, "text/event-stream")
+}
+
+func copyWithFlush(w http.ResponseWriter, src io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		_, _ = io.Copy(w, src)
+		return
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if err != nil {
+			return
+		}
+	}
 }

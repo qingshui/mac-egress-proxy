@@ -1,14 +1,19 @@
 # 内部部署文档（含内网地址，不提交）
-README.internal.md
+*.internal.md
 
 # 计划/临时文档
 PLAN*.md
 
+# 本地配置与敏感启动脚本
+mepctl.env
+run.sh
+
 # 密钥
 .token
 
-# 日志
+# 日志与轮转归档
 *.log
+*.log.*
 
 # 构建产物
 mac-egress-proxy
