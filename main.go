@@ -15,6 +15,13 @@ import (
 	"time"
 )
 
+func resolveServerFlag(serverFlag string) string {
+	if serverFlag != "" {
+		return serverFlag
+	}
+	return strings.TrimSpace(os.Getenv("MEP_SERVER"))
+}
+
 func resolveTokenFlag(tokenFlag, tokenFileFlag string) (string, error) {
 	tok := tokenFlag
 	if tok == "" && tokenFileFlag != "" {
@@ -119,9 +126,10 @@ func main() {
 
 	case "client":
 		fs := flag.NewFlagSet("client", flag.ExitOnError)
-		server := fs.String("server", "", "服务器隧道地址 host:port")
+		server := fs.String("server", "", "服务器隧道地址 host:port（也可用 MEP_SERVER 环境变量）")
 		token := fs.String("token", "", "隧道握手 token（不推荐命令行直接传，优先用 -token-file 或 MEP_TOKEN）")
 		tokenFile := fs.String("token-file", "", "从文件读取隧道握手 token（避免在 ps 命令行暴露）")
+		config := fs.String("config", "", "客户端配置文件路径（KEY=VALUE：SERVER/TOKEN/TOKEN_FILE/UPSTREAM/UPSTREAM_INSECURE；省略时依次尝试 MEP_CONFIG、./client.env、可执行文件同目录 client.env）")
 		dialTimeout := fs.Int("dial-timeout", 10, "拨号目标主机超时（秒）")
 		maxStreams := fs.Int("max-streams", defaultMaxStreams, "最大并发代理流数量（<=0 不限制）")
 		allowLoopback := fs.Bool("allow-loopback", false, "允许代理访问客户端本机回环/链路本地地址（默认禁止防 SSRF）")
@@ -133,12 +141,29 @@ func main() {
 		tlsPin := fs.String("tls-pin", "", "可选隧道 TLS 服务端证书 SHA-256 指纹（配对服务端 -tls-self-signed）")
 		tlsInsecure := fs.Bool("tls-insecure", false, "隧道 TLS 跳过证书校验（仅测试用，生产请用 -tls-ca 或 -tls-pin）")
 		_ = fs.Parse(args)
+		setFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
-		if *server == "" {
-			fmt.Fprintln(os.Stderr, "client: -server 必填")
+		configPath := *config
+		if configPath == "" {
+			configPath = defaultClientConfigPath()
+		}
+		var fileCfg *clientFileConfig
+		if configPath != "" {
+			fc, err := loadClientConfig(configPath)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "client:", err)
+				os.Exit(2)
+			}
+			fileCfg = fc
+		}
+
+		srv := resolveClientServer(*server, fileCfg)
+		if srv == "" {
+			fmt.Fprintln(os.Stderr, "client: 缺少服务器地址：请用 -config 配置文件（SERVER=...）、-server 或 MEP_SERVER 指定")
 			os.Exit(2)
 		}
-		tok, err := resolveTokenFlag(*token, *tokenFile)
+		tok, err := resolveClientToken(*token, *tokenFile, fileCfg)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "client:", err)
 			os.Exit(2)
@@ -147,12 +172,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, "client: -dial-timeout 必须大于 0")
 			os.Exit(2)
 		}
-		dial, err := parseUpstream(*upstream, *upstreamInsecure, time.Duration(*dialTimeout)*time.Second, *allowLoopback)
+		upstreamRaw := resolveClientUpstream(*upstream, setFlags["upstream"], fileCfg)
+		upstreamInsecureVal := resolveClientBool(*upstreamInsecure, setFlags["upstream-insecure"], fileCfg != nil && fileCfg.UpstreamInsecure)
+		dial, err := parseUpstream(upstreamRaw, upstreamInsecureVal, time.Duration(*dialTimeout)*time.Second, *allowLoopback)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "client:", err)
 			os.Exit(2)
 		}
-		tlsCfg, err := buildClientTLSConfig(*server, clientTLSOptions{
+		tlsCfg, err := buildClientTLSConfig(srv, clientTLSOptions{
 			Enabled:    *tlsEnabled,
 			CAFile:     *tlsCA,
 			ServerName: *tlsServerName,
@@ -165,7 +192,7 @@ func main() {
 		}
 
 		cfg := ClientConfig{
-			Server:     *server,
+			Server:     srv,
 			Token:      tok,
 			Dial:       dial,
 			MaxStreams: *maxStreams,
@@ -188,8 +215,8 @@ func usage() {
     可选: [-proxy-auth user:pass] [-dial-timeout 20] [-session-policy replace|reject]
           [-tls-cert FILE -tls-key FILE | -tls-self-signed]
 
-  mac-egress-proxy client -server HOST:8892 (-token-file FILE | -token TOKEN | MEP_TOKEN=...)
-    可选: [-dial-timeout 10] [-max-streams 512] [-allow-loopback]
+  mac-egress-proxy client (-config FILE | -server HOST:8892 | MEP_SERVER=HOST:8892) (-token-file FILE | -token TOKEN | MEP_TOKEN=...)
+    可选: [-config FILE] [-dial-timeout 10] [-max-streams 512] [-allow-loopback]
           [-upstream http(s)://[user:pass@]host[:port]] [-upstream-insecure]
           [-tls] [-tls-ca FILE] [-tls-server-name NAME] [-tls-pin SHA256] [-tls-insecure]`)
 }

@@ -274,6 +274,7 @@ resolve_token() {
 # token 绝不拼接到命令行参数中：优先传 -token-file，否则通过 MEP_TOKEN 环境变量传递。
 build_args() {
   START_ARGS=("$ROLE")
+  PASS_MEP_SERVER=""
   if [ "$TOKEN_SOURCE" = "file" ] && [ -r "$TOKEN_FILE" ]; then
     START_ARGS+=(-token-file "$TOKEN_FILE")
     PASS_MEP_TOKEN=""
@@ -289,7 +290,7 @@ build_args() {
     [ -n "${TLS_KEY:-}" ] && START_ARGS+=(-tls-key "$TLS_KEY")
     is_true "${TLS_SELF_SIGNED:-}" && START_ARGS+=(-tls-self-signed)
   else
-    START_ARGS+=(-server "$SERVER")
+    PASS_MEP_SERVER="$SERVER"
     [ -n "${DIAL_TIMEOUT:-}" ] && START_ARGS+=(-dial-timeout "$DIAL_TIMEOUT")
     [ -n "${MAX_STREAMS:-}" ] && START_ARGS+=(-max-streams "$MAX_STREAMS")
     is_true "${ALLOW_LOOPBACK:-}" && START_ARGS+=(-allow-loopback)
@@ -386,8 +387,8 @@ do_start() {
 
   mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
   rotate_log "$LOG_FILE"
-  if [ -n "${PASS_MEP_TOKEN:-}" ] || [ -n "${PROXY_AUTH:-}" ]; then
-    MEP_TOKEN="${PASS_MEP_TOKEN:-}" MEP_PROXY_AUTH="${PROXY_AUTH:-}" \
+  if [ -n "${PASS_MEP_TOKEN:-}" ] || [ -n "${PROXY_AUTH:-}" ] || [ -n "${PASS_MEP_SERVER:-}" ]; then
+    MEP_TOKEN="${PASS_MEP_TOKEN:-}" MEP_PROXY_AUTH="${PROXY_AUTH:-}" MEP_SERVER="${PASS_MEP_SERVER:-}" \
       nohup "$BIN" "${START_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
   else
     nohup "$BIN" "${START_ARGS[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
@@ -426,6 +427,9 @@ do_run() {
   exec >> "$LOG_FILE" 2>&1
   if [ -n "${PASS_MEP_TOKEN:-}" ]; then
     export MEP_TOKEN="$PASS_MEP_TOKEN"
+  fi
+  if [ -n "${PASS_MEP_SERVER:-}" ]; then
+    export MEP_SERVER="$PASS_MEP_SERVER"
   fi
   if [ -n "${PROXY_AUTH:-}" ]; then
     export MEP_PROXY_AUTH="$PROXY_AUTH"

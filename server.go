@@ -92,6 +92,20 @@ func (h *sessionHolder) clearIfMatch(s *yamux.Session) {
 	h.mu.Unlock()
 }
 
+func (h *sessionHolder) snapshot() sessionSnapshot {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sess == nil || h.sess.IsClosed() {
+		return sessionSnapshot{}
+	}
+	return sessionSnapshot{
+		Connected:   true,
+		ID:          h.id,
+		RemoteAddr:  h.remoteAddr,
+		ConnectedAt: h.connectedAt,
+	}
+}
+
 func (h *sessionHolder) get() *yamux.Session {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -219,6 +233,15 @@ func isLoopbackListenAddr(addr string) bool {
 	return false
 }
 
+// listenTCP 监听 TCP 地址；显式指定 0.0.0.0 时强制 IPv4 wildcard（否则 Go 会绑成双栈 [::]）。
+func listenTCP(addr string) (net.Listener, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil && host == "0.0.0.0" {
+		return net.Listen("tcp4", addr)
+	}
+	return net.Listen("tcp", addr)
+}
+
 func runServer(ctx context.Context, cfg ServerConfig) error {
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 20 * time.Second
@@ -230,11 +253,11 @@ func runServer(ctx context.Context, cfg ServerConfig) error {
 		return fmt.Errorf("invalid -session-policy %q (want replace or reject)", cfg.SessionPolicy)
 	}
 
-	rawTunnelLn, err := net.Listen("tcp", cfg.TunnelListen)
+	rawTunnelLn, err := listenTCP(cfg.TunnelListen)
 	if err != nil {
 		return fmt.Errorf("listen tunnel %s: %w", cfg.TunnelListen, err)
 	}
-	proxyLn, err := net.Listen("tcp", cfg.ProxyListen)
+	proxyLn, err := listenTCP(cfg.ProxyListen)
 	if err != nil {
 		_ = rawTunnelLn.Close()
 		return fmt.Errorf("listen proxy %s: %w", cfg.ProxyListen, err)
@@ -265,6 +288,20 @@ func runServerWithListeners(ctx context.Context, cfg ServerConfig, proxyLn, rawT
 
 	holder := &sessionHolder{}
 	defer holder.closeAll()
+
+	stats := newServerStats()
+	statusSrc := &statusSource{
+		meta: serverMeta{
+			ProxyListen:      proxyLn.Addr().String(),
+			TunnelListen:     tln.Addr().String(),
+			TLSEnabled:       cfg.TLSConfig != nil,
+			ProxyAuthEnabled: expectedProxyAuth != "",
+			SessionPolicy:    cfg.SessionPolicy,
+			DialTimeout:      cfg.DialTimeout,
+		},
+		stats:  stats,
+		holder: holder,
+	}
 
 	limiter := newAuthRateLimiter()
 	handshakeSem := make(chan struct{}, 64)
@@ -361,16 +398,25 @@ func runServerWithListeners(ctx context.Context, cfg ServerConfig, proxyLn, rawT
 	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 直接请求（非代理绝对 URI）的 /status 由状态页处理，不影响经代理转发到上游的 /status。
+		if r.URL.Host == "" && r.URL.Path == "/status" {
+			serveStatus(w, r, expectedProxyAuth, statusSrc)
+			return
+		}
 		if expectedProxyAuth != "" && !checkProxyAuth(r, expectedProxyAuth) {
 			w.Header().Set("Proxy-Authenticate", `Basic realm="mac-egress-proxy"`)
 			http.Error(w, "407 Proxy Authentication Required", http.StatusProxyAuthRequired)
 			return
 		}
+		stats.activeConns.Add(1)
+		defer stats.activeConns.Add(-1)
 		if r.Method == http.MethodConnect {
-			serveConnect(w, r, holder, cfg.DialTimeout)
+			stats.connectRequests.Add(1)
+			serveConnect(w, r, holder, cfg.DialTimeout, stats)
 			return
 		}
-		serveHTTP(w, r, transport)
+		stats.httpRequests.Add(1)
+		serveHTTP(w, r, transport, stats)
 	})
 
 	srv := &http.Server{
@@ -431,31 +477,41 @@ func normalizeConnectTarget(host string) (string, error) {
 }
 
 // serveConnect 处理 CONNECT（HTTPS 或其他 TCP 隧道）。
-func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder, dialTimeout time.Duration) {
+func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder, dialTimeout time.Duration, stats *serverStats) {
+	fail := func() {
+		if stats != nil {
+			stats.requestsFailed.Add(1)
+		}
+	}
 	target, err := normalizeConnectTarget(r.Host)
 	if err != nil {
+		fail()
 		http.Error(w, "400 Bad Request: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	stream, err := dialViaTunnel(r.Context(), holder, target, dialTimeout)
 	if err != nil {
+		fail()
 		log.Printf("CONNECT %s: %v", target, err)
 		http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
+		fail()
 		_ = stream.Close()
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
 		return
 	}
 	conn, rw, err := hj.Hijack()
 	if err != nil {
+		fail()
 		_ = stream.Close()
 		return
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		fail()
 		_ = conn.Close()
 		_ = stream.Close()
 		return
@@ -467,7 +523,12 @@ func serveConnect(w http.ResponseWriter, r *http.Request, holder *sessionHolder,
 	if rw.Reader.Buffered() > 0 {
 		clientConn = &connWithReader{Conn: conn, r: rw.Reader}
 	}
-	pipeBoth(clientConn, stream)
+	var hooks pipeHooks
+	if stats != nil {
+		hooks.aToB = func(n int64) { stats.bytesUp.Add(uint64(n)) }
+		hooks.bToA = func(n int64) { stats.bytesDown.Add(uint64(n)) }
+	}
+	pipeBothWith(clientConn, stream, hooks)
 }
 
 var hopByHopHeaders = []string{
@@ -497,12 +558,19 @@ func removeHopByHopHeaders(h http.Header) {
 }
 
 // serveHTTP 处理普通 HTTP 代理请求（要求绝对 URI）。
-func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport) {
+func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport, stats *serverStats) {
+	fail := func() {
+		if stats != nil {
+			stats.requestsFailed.Add(1)
+		}
+	}
 	if r.URL.Host == "" {
+		fail()
 		http.Error(w, "400 Bad Request: this is an HTTP proxy; use absolute URI or CONNECT", http.StatusBadRequest)
 		return
 	}
 	if r.URL.Scheme != "" && r.URL.Scheme != "http" && r.URL.Scheme != "https" {
+		fail()
 		http.Error(w, "400 Bad Request: unsupported URL scheme "+r.URL.Scheme, http.StatusBadRequest)
 		return
 	}
@@ -514,9 +582,16 @@ func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport
 	if out.URL.Scheme == "" {
 		out.URL.Scheme = "http"
 	}
+	if stats != nil && out.Body != nil && out.Body != http.NoBody {
+		out.Body = &countingReadCloser{
+			ReadCloser: out.Body,
+			cb:         func(n int64) { stats.bytesUp.Add(uint64(n)) },
+		}
+	}
 
 	resp, err := transport.RoundTrip(out)
 	if err != nil {
+		fail()
 		log.Printf("HTTP %s %s: %v", r.Method, r.URL, err)
 		http.Error(w, "502 Bad Gateway: "+err.Error(), http.StatusBadGateway)
 		return
@@ -534,12 +609,16 @@ func serveHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transport
 	for k := range resp.Trailer {
 		w.Header().Add("Trailer", k)
 	}
+	var bodyReader io.Reader = resp.Body
+	if stats != nil {
+		bodyReader = &countingReader{r: resp.Body, cb: func(n int64) { stats.bytesDown.Add(uint64(n)) }}
+	}
 	w.WriteHeader(resp.StatusCode)
 
 	if shouldStreamFlush(resp) {
-		copyWithFlush(w, resp.Body)
+		copyWithFlush(w, bodyReader)
 	} else {
-		_, _ = io.Copy(w, resp.Body)
+		_, _ = io.Copy(w, bodyReader)
 	}
 
 	for k, vs := range resp.Trailer {

@@ -120,6 +120,24 @@ func TestResolveTokenFlag(t *testing.T) {
 	}
 }
 
+func TestResolveServerFlag(t *testing.T) {
+	t.Setenv("MEP_SERVER", "env.example:8892")
+	if got := resolveServerFlag("flag.example:8880"); got != "flag.example:8880" {
+		t.Fatalf("flag priority failed: got %q", got)
+	}
+	if got := resolveServerFlag(""); got != "env.example:8892" {
+		t.Fatalf("env fallback failed: got %q", got)
+	}
+	t.Setenv("MEP_SERVER", "  trimmed.example:8880  ")
+	if got := resolveServerFlag(""); got != "trimmed.example:8880" {
+		t.Fatalf("env trim failed: got %q", got)
+	}
+	t.Setenv("MEP_SERVER", "")
+	if got := resolveServerFlag(""); got != "" {
+		t.Fatalf("expected empty, got %q", got)
+	}
+}
+
 func TestParseUpstream(t *testing.T) {
 	d, err := parseUpstream("", false, 5*time.Second, false)
 	if err != nil || d.proxyURL != nil {

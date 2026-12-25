@@ -44,6 +44,20 @@ nohup ./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
   > mep-client.log 2>&1 &
 ```
 
+客户端也支持从配置文件读取连接参数，启动命令行无需出现服务器地址与 token（`KEY=VALUE`，支持 `SERVER`、`TOKEN`、`TOKEN_FILE`、`UPSTREAM`、`UPSTREAM_INSECURE`；相对路径的 `TOKEN_FILE` 相对配置文件所在目录解析）：
+
+```bash
+# client.env 内容示例:
+# SERVER=SERVER_HOST:8892
+# TOKEN=<token>
+# UPSTREAM=http://user:pass@proxy.example.com:8080   # 可选，上游 HTTP(S) 代理
+# UPSTREAM_INSECURE=true                              # 可选，上游为 https 时跳过证书校验
+./mac-egress-proxy client -config client.env
+# 省略 -config 时依次尝试 MEP_CONFIG 环境变量、当前目录 client.env、可执行文件同目录 client.env
+```
+
+优先级：命令行参数 > 配置文件 > 环境变量（`MEP_SERVER` / `MEP_TOKEN`）。原有 `-server` + `-token-file`（或 `-token` / `MEP_TOKEN`）方式继续可用。
+
 客户端断线后自动退避重连（`1s → 5s`，稳定建连后自动重置回 `1s`），支持 `SIGINT`/`SIGTERM` 优雅退出。
 
 #### 可选：隧道 TLS 加密
@@ -108,6 +122,20 @@ curl -x http://127.0.0.1:8890 http://example.com/
 # 若开启了 -proxy-auth:
 curl -x http://user:pass@SERVER_HOST:8890 https://ipinfo.io/json
 ```
+
+### 状态页 `/status`
+
+服务端在现有代理端口上直接响应 `GET /status`（**不要用 `curl -x`**，那是代理请求；带绝对 URI 被代理转发到上游的 `/status` 不受影响）：
+
+```bash
+curl http://127.0.0.1:8890/status              # 自包含 HTML 状态页，5 秒自动刷新
+curl 'http://127.0.0.1:8890/status?format=json' # JSON（也支持 Accept: application/json）
+# 若服务端开启了 -proxy-auth，状态页复用该凭据（Proxy-Authorization 或 Authorization 均可）:
+curl -u user:pass http://127.0.0.1:8890/status
+```
+
+展示内容：服务端监听与配置摘要、客户端隧道连接状态（会话号、地址、连接时长）、流量统计与运行时信息。
+统计为进程内累计、重启清零：`bytes_up_*` 为客户端经代理发往目标的正文/隧道载荷字节，`bytes_down_*` 为目标返回给客户端的字节（不含 HTTP 头部）；`status` 在客户端隧道已连接时为 `ok`，未连接时为 `degraded`。
 
 ## 协议
 

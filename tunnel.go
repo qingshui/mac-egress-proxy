@@ -274,27 +274,41 @@ func abortConn(c io.ReadWriteCloser) {
 	_ = c.Close()
 }
 
+type pipeHooks struct {
+	aToB func(int64)
+	bToA func(int64)
+}
+
 // pipeBoth 双向转发：
 // - 正常 EOF 时传播半关闭（CloseWrite / yamux FIN），不截断另一方向尚未传完的数据；
 // - 出错或不支持半关闭时立即触发 SetDeadline(now) + Close 唤醒阻塞读，防止 yamux.Stream 残留 goroutine；
 // - 返回前始终等待两个转发 goroutine 全部退出，消除 goroutine 泄漏。
 func pipeBoth(a, b io.ReadWriteCloser) {
+	pipeBothWith(a, b, pipeHooks{})
+}
+
+// pipeBothWith 与 pipeBoth 相同，额外通过 hooks 上报 a→b / b→a 方向的字节数。
+func pipeBothWith(a, b io.ReadWriteCloser, hooks pipeHooks) {
 	type copyRes struct {
 		err        error
 		halfClosed bool
 	}
 	done := make(chan copyRes, 2)
-	cp := func(dst, src io.ReadWriteCloser) {
+	cp := func(dst, src io.ReadWriteCloser, onBytes func(int64)) {
 		buf := make([]byte, 32*1024)
-		_, err := io.CopyBuffer(dst, src, buf)
+		var r io.Reader = src
+		if onBytes != nil {
+			r = &countingReader{r: src, cb: onBytes}
+		}
+		_, err := io.CopyBuffer(dst, r, buf)
 		hc := false
 		if err == nil {
 			hc = halfCloseWrite(dst)
 		}
 		done <- copyRes{err: err, halfClosed: hc}
 	}
-	go cp(a, b)
-	go cp(b, a)
+	go cp(a, b, hooks.bToA)
+	go cp(b, a, hooks.aToB)
 
 	first := <-done
 	if first.err != nil || !first.halfClosed {
