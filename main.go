@@ -82,7 +82,9 @@ func main() {
 		tlsCert := fs.String("tls-cert", "", "可选隧道 TLS 证书路径（与 -tls-key 配合启用 TLS）")
 		tlsKey := fs.String("tls-key", "", "可选隧道 TLS 私钥路径")
 		tlsSelfSigned := fs.Bool("tls-self-signed", false, "可选：内存中自动生成自签 TLS 证书（启动日志打印 SHA-256 指纹供客户端 -tls-pin）")
-		proxyTLS := fs.Bool("proxy-tls", false, "在代理端口同时支持 HTTPS 代理（TLS 与明文 HTTP 自动识别；需配合 -tls-cert/-tls-key 或 -tls-self-signed）")
+		proxyTLS := fs.Bool("proxy-tls", false, "在代理端口同时支持 HTTPS 代理（TLS 与明文 HTTP 自动识别；需配合 -tls-cert/-tls-key、-tls-self-signed 或 -proxy-tls-cert/-proxy-tls-key）")
+		proxyTLSCert := fs.String("proxy-tls-cert", "", "可选：HTTPS 代理端口证书路径（与 -proxy-tls-key 配合；不配则复用隧道证书）")
+		proxyTLSKey := fs.String("proxy-tls-key", "", "可选：HTTPS 代理端口私钥路径")
 		_ = fs.Parse(args)
 
 		tok, err := resolveTokenFlag(*token, *tokenFile)
@@ -111,13 +113,30 @@ func main() {
 		if tlsCfg != nil && fp != "" {
 			log.Printf("tunnel TLS enabled (cert sha256 pin: %s)", fp)
 		}
-		if *proxyTLS && tlsCfg == nil {
-			fmt.Fprintln(os.Stderr, "server: -proxy-tls 需要同时配置 -tls-cert/-tls-key 或 -tls-self-signed")
-			os.Exit(2)
-		}
 		var proxyTLSConfig *tls.Config
+		if *proxyTLSCert != "" || *proxyTLSKey != "" {
+			if *proxyTLSCert == "" || *proxyTLSKey == "" {
+				fmt.Fprintln(os.Stderr, "server: -proxy-tls-cert 与 -proxy-tls-key 必须成对配置")
+				os.Exit(2)
+			}
+			pc, _, err := buildServerTLSConfig(serverTLSOptions{
+				CertFile: *proxyTLSCert,
+				KeyFile:  *proxyTLSKey,
+			})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "server: proxy TLS:", err)
+				os.Exit(2)
+			}
+			proxyTLSConfig = pc
+		}
 		if *proxyTLS {
-			proxyTLSConfig = tlsCfg
+			if proxyTLSConfig == nil {
+				proxyTLSConfig = tlsCfg
+			}
+			if proxyTLSConfig == nil {
+				fmt.Fprintln(os.Stderr, "server: -proxy-tls 需要同时配置 -tls-cert/-tls-key、-tls-self-signed 或 -proxy-tls-cert/-proxy-tls-key")
+				os.Exit(2)
+			}
 		}
 
 		cfg := ServerConfig{
