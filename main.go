@@ -129,11 +129,12 @@ func main() {
 		server := fs.String("server", "", "服务器隧道地址 host:port（也可用 MEP_SERVER 环境变量）")
 		token := fs.String("token", "", "隧道握手 token（不推荐命令行直接传，优先用 -token-file 或 MEP_TOKEN）")
 		tokenFile := fs.String("token-file", "", "从文件读取隧道握手 token（避免在 ps 命令行暴露）")
-		config := fs.String("config", "", "客户端配置文件路径（KEY=VALUE：SERVER/TOKEN/TOKEN_FILE/UPSTREAM/UPSTREAM_INSECURE；省略时依次尝试 MEP_CONFIG、./client.env、可执行文件同目录 client.env）")
+		config := fs.String("config", "", "客户端配置文件路径（KEY=VALUE：SERVER/TOKEN/TOKEN_FILE/UPSTREAM/UPSTREAM_DOMAINS/UPSTREAM_INSECURE；省略时依次尝试 MEP_CONFIG、./client.env、可执行文件同目录 client.env）")
 		dialTimeout := fs.Int("dial-timeout", 10, "拨号目标主机超时（秒）")
 		maxStreams := fs.Int("max-streams", defaultMaxStreams, "最大并发代理流数量（<=0 不限制）")
 		allowLoopback := fs.Bool("allow-loopback", false, "允许代理访问客户端本机回环/链路本地地址（默认禁止防 SSRF）")
 		upstream := fs.String("upstream", "", "可选上游代理 URL（http:// 或 https://，支持 user:pass@host[:port]）；不配=用本机网络")
+		upstreamDomains := fs.String("upstream-domains", "", "可选：逗号/空白分隔的域名后缀列表；配置后仅命中域名的目标走 -upstream，其余直连本机网络")
 		upstreamInsecure := fs.Bool("upstream-insecure", false, "上游为 https 时跳过代理证书校验（IP 访问自签/域名证书时用）")
 		tlsEnabled := fs.Bool("tls", false, "启用隧道 TLS 加密（需服务端也启用 TLS）")
 		tlsCA := fs.String("tls-ca", "", "可选隧道 TLS 自定义 CA 证书路径")
@@ -179,6 +180,12 @@ func main() {
 			fmt.Fprintln(os.Stderr, "client:", err)
 			os.Exit(2)
 		}
+		domainsRaw := resolveClientUpstreamDomains(*upstreamDomains, setFlags["upstream-domains"], fileCfg)
+		if strings.TrimSpace(domainsRaw) != "" && strings.TrimSpace(upstreamRaw) == "" {
+			fmt.Fprintln(os.Stderr, "client: 配置 UPSTREAM_DOMAINS 时必须同时配置 UPSTREAM")
+			os.Exit(2)
+		}
+		dial.setRouteDomains(domainsRaw)
 		tlsCfg, err := buildClientTLSConfig(srv, clientTLSOptions{
 			Enabled:    *tlsEnabled,
 			CAFile:     *tlsCA,
@@ -217,6 +224,6 @@ func usage() {
 
   mac-egress-proxy client (-config FILE | -server HOST:8892 | MEP_SERVER=HOST:8892) (-token-file FILE | -token TOKEN | MEP_TOKEN=...)
     可选: [-config FILE] [-dial-timeout 10] [-max-streams 512] [-allow-loopback]
-          [-upstream http(s)://[user:pass@]host[:port]] [-upstream-insecure]
+          [-upstream http(s)://[user:pass@]host[:port]] [-upstream-domains d1,d2,...] [-upstream-insecure]
           [-tls] [-tls-ca FILE] [-tls-server-name NAME] [-tls-pin SHA256] [-tls-insecure]`)
 }

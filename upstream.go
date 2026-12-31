@@ -24,6 +24,7 @@ type upstreamDialer struct {
 	insecure      bool     // 上游为 https 时跳过证书校验
 	allowLoopback bool     // 是否允许代理访问本机回环/链路本地地址（默认 false 防 SSRF）
 	timeout       time.Duration
+	domains       []string // 非空时：仅命中这些域名后缀的目标走上游，其余直连
 }
 
 // parseUpstream 解析 -upstream 参数。空串表示直连。
@@ -87,7 +88,66 @@ func (d *upstreamDialer) String() string {
 		return "direct (local network)"
 	}
 	// 不输出 User 凭据，防止日志泄露上游代理密码
-	return d.proxyURL.Scheme + "://" + d.proxyAddr
+	base := d.proxyURL.Scheme + "://" + d.proxyAddr
+	if len(d.domains) == 0 {
+		return base
+	}
+	return "direct by default, upstream " + base + " for " + strconv.Itoa(len(d.domains)) + " domain(s)"
+}
+
+// parseDomainRules 解析逗号/空白分隔的域名后缀列表，统一为小写并去掉前导 "*." 或 "."。
+func parseDomainRules(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
+	seen := make(map[string]bool)
+	out := make([]string, 0, len(fields))
+	for _, field := range fields {
+		rule := strings.ToLower(strings.TrimSpace(field))
+		rule = strings.TrimPrefix(rule, "*.")
+		rule = strings.TrimPrefix(rule, ".")
+		rule = strings.TrimSuffix(rule, ".")
+		if rule == "" || seen[rule] {
+			continue
+		}
+		seen[rule] = true
+		out = append(out, rule)
+	}
+	return out
+}
+
+// setRouteDomains 设置按目标域名分流的上游规则；空串表示不启用域名规则（有上游则全部走上游）。
+func (d *upstreamDialer) setRouteDomains(raw string) {
+	d.domains = parseDomainRules(raw)
+}
+
+func hostMatchesDomains(host string, domains []string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	for _, domain := range domains {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
+}
+
+// routesViaUpstream 判断目标是否应走上游代理：无上游恒为 false；
+// 未配置域名规则时有上游全部走上游；配置了规则时仅命中域名后缀的目标走上游。
+func (d *upstreamDialer) routesViaUpstream(target string) bool {
+	if d.proxyURL == nil {
+		return false
+	}
+	if len(d.domains) == 0 {
+		return true
+	}
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	return hostMatchesDomains(host, d.domains)
 }
 
 func isBlockedIP(ip net.IP) bool {
@@ -120,7 +180,7 @@ func (d *upstreamDialer) Dial(ctx context.Context, target string) (net.Conn, err
 	dialCtx, cancel := context.WithTimeout(ctx, d.timeout)
 	defer cancel()
 
-	if d.proxyURL == nil {
+	if !d.routesViaUpstream(target) {
 		return d.dialDirect(dialCtx, target)
 	}
 	return d.dialViaUpstream(dialCtx, target)

@@ -14,11 +14,12 @@ type clientFileConfig struct {
 	Token            string
 	TokenFile        string
 	Upstream         string
+	UpstreamDomains  string
 	UpstreamInsecure bool
 }
 
 // loadClientConfig 解析客户端配置文件：
-// 支持 SERVER / TOKEN / TOKEN_FILE / UPSTREAM / UPSTREAM_INSECURE；
+// 支持 SERVER / TOKEN / TOKEN_FILE / UPSTREAM / UPSTREAM_DOMAINS / UPSTREAM_INSECURE；
 // 忽略空行与 # 开头注释；未知键报错。
 // TOKEN_FILE 为相对路径时相对配置文件所在目录解析。
 func loadClientConfig(path string) (*clientFileConfig, error) {
@@ -50,6 +51,8 @@ func loadClientConfig(path string) (*clientFileConfig, error) {
 			cfg.TokenFile = val
 		case "UPSTREAM":
 			cfg.Upstream = val
+		case "UPSTREAM_DOMAINS":
+			cfg.UpstreamDomains = val
 		case "UPSTREAM_INSECURE":
 			b, err := strconv.ParseBool(val)
 			if err != nil {
@@ -111,6 +114,16 @@ func resolveClientUpstream(upstreamFlag string, flagSet bool, fileCfg *clientFil
 	}
 	if fileCfg != nil {
 		return fileCfg.Upstream
+	}
+	return ""
+}
+
+func resolveClientUpstreamDomains(domainsFlag string, flagSet bool, fileCfg *clientFileConfig) string {
+	if flagSet {
+		return domainsFlag
+	}
+	if fileCfg != nil {
+		return fileCfg.UpstreamDomains
 	}
 	return ""
 }
