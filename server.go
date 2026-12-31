@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -20,13 +21,14 @@ import (
 
 // ServerConfig 服务端运行参数。
 type ServerConfig struct {
-	ProxyListen   string
-	TunnelListen  string
-	Token         string
-	ProxyAuth     string // 可选 "user:pass"，非空时强制 Proxy-Authorization Basic 鉴权
-	DialTimeout   time.Duration
-	SessionPolicy string      // "replace"（默认）或 "reject"
-	TLSConfig     *tls.Config // 可选，非 nil 时在隧道端口启用 TLS
+	ProxyListen    string
+	TunnelListen   string
+	Token          string
+	ProxyAuth      string // 可选 "user:pass"，非空时强制 Proxy-Authorization Basic 鉴权
+	DialTimeout    time.Duration
+	SessionPolicy  string      // "replace"（默认）或 "reject"
+	TLSConfig      *tls.Config // 可选，非 nil 时在隧道端口启用 TLS
+	ProxyTLSConfig *tls.Config // 可选，非 nil 时在代理端口同时支持 HTTPS 代理（TLS）与明文 HTTP 代理
 }
 
 // sessionHolder 保存当前客户端 tunnel session，并提供生命周期与替换追踪。
@@ -233,6 +235,42 @@ func isLoopbackListenAddr(addr string) bool {
 	return false
 }
 
+// autoTLSListener 在同一端口同时接受明文 HTTP 代理和 TLS（HTTPS 代理）连接：
+// 通过读取首字节区分（0x16 为 TLS ClientHello，其余按明文 HTTP 处理）。
+type autoTLSListener struct {
+	net.Listener
+	cfg *tls.Config
+}
+
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func (l *autoTLSListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		br := bufio.NewReader(c)
+		first, err := br.Peek(1)
+		_ = c.SetReadDeadline(time.Time{})
+		if err != nil {
+			_ = c.Close()
+			continue
+		}
+		pc := &peekedConn{Conn: c, r: br}
+		if first[0] == 0x16 {
+			return tls.Server(pc, l.cfg), nil
+		}
+		return pc, nil
+	}
+}
+
 // listenTCP 监听 TCP 地址；显式指定 0.0.0.0 时强制 IPv4 wildcard（否则 Go 会绑成双栈 [::]）。
 func listenTCP(addr string) (net.Listener, error) {
 	host, _, err := net.SplitHostPort(addr)
@@ -295,6 +333,7 @@ func runServerWithListeners(ctx context.Context, cfg ServerConfig, proxyLn, rawT
 			ProxyListen:      proxyLn.Addr().String(),
 			TunnelListen:     tln.Addr().String(),
 			TLSEnabled:       cfg.TLSConfig != nil,
+			ProxyTLS:         cfg.ProxyTLSConfig != nil,
 			ProxyAuthEnabled: expectedProxyAuth != "",
 			SessionPolicy:    cfg.SessionPolicy,
 			DialTimeout:      cfg.DialTimeout,
@@ -439,8 +478,14 @@ func runServerWithListeners(ctx context.Context, cfg ServerConfig, proxyLn, rawT
 		_ = srv.Shutdown(shutCtx)
 	}()
 
-	log.Printf("http proxy listening on %s", proxyLn.Addr())
-	err := srv.Serve(proxyLn)
+	pln := proxyLn
+	proxyLabel := ""
+	if cfg.ProxyTLSConfig != nil {
+		pln = &autoTLSListener{Listener: proxyLn, cfg: cfg.ProxyTLSConfig}
+		proxyLabel = " (HTTP + HTTPS)"
+	}
+	log.Printf("http proxy listening on %s%s", proxyLn.Addr(), proxyLabel)
+	err := srv.Serve(pln)
 	if errors.Is(err, http.ErrServerClosed) {
 		<-shutdownDone
 		return nil

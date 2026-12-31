@@ -34,6 +34,7 @@ type serverMeta struct {
 	ProxyListen      string
 	TunnelListen     string
 	TLSEnabled       bool
+	ProxyTLS         bool
 	ProxyAuthEnabled bool
 	SessionPolicy    string
 	DialTimeout      time.Duration
@@ -51,6 +52,7 @@ type statusServerInfo struct {
 	ProxyListen        string `json:"proxy_listen"`
 	TunnelListen       string `json:"tunnel_listen"`
 	TLS                bool   `json:"tls"`
+	ProxyTLS           bool   `json:"proxy_tls"`
 	ProxyAuthEnabled   bool   `json:"proxy_auth_enabled"`
 	SessionPolicy      string `json:"session_policy"`
 	DialTimeoutSeconds int    `json:"dial_timeout_seconds"`
@@ -125,6 +127,7 @@ func (s *statusSource) snapshot() statusResponse {
 			ProxyListen:        s.meta.ProxyListen,
 			TunnelListen:       s.meta.TunnelListen,
 			TLS:                s.meta.TLSEnabled,
+			ProxyTLS:           s.meta.ProxyTLS,
 			ProxyAuthEnabled:   s.meta.ProxyAuthEnabled,
 			SessionPolicy:      s.meta.SessionPolicy,
 			DialTimeoutSeconds: int(s.meta.DialTimeout.Seconds()),
