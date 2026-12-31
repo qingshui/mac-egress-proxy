@@ -11,6 +11,7 @@ run.sh
 
 # 密钥
 .token
+tls.pin
 
 # 日志与轮转归档
 *.log

@@ -37,6 +37,28 @@ nohup ./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
   > mep-server.log 2>&1 &
 ```
 
+#### 可选：代理端口同时支持 HTTPS 代理（`-proxy-tls`）
+
+开启后代理端口按连接首字节自动识别明文 HTTP 与 TLS（HTTPS 代理），同一端口同时兼容新旧客户端：
+
+```bash
+# 复用隧道 TLS 证书
+./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
+  -token-file ~/mac-egress-proxy.token -proxy-auth user:pass \
+  -tls-cert server.crt -tls-key server.key -proxy-tls
+
+# 或使用独立证书（如公开 CA / Let's Encrypt 签发的 IP 证书），不影响隧道证书与 -tls-pin
+./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
+  -token-file ~/mac-egress-proxy.token -proxy-auth user:pass \
+  -tls-cert tunnel.crt -tls-key tunnel.key \
+  -proxy-tls -proxy-tls-cert proxy.crt -proxy-tls-key proxy.key
+
+# 客户端（curl >= 7.52 支持 HTTPS-proxy）
+curl --proxy https://user:pass@SERVER_HOST:8890 https://example.com/
+```
+
+- `/status` 的 `server` 字段会返回 `"proxy_tls": true`
+
 ### 客户端（主动连服务器）
 
 ```bash
@@ -51,6 +73,7 @@ nohup ./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
 # SERVER=SERVER_HOST:8892
 # TOKEN=<token>
 # UPSTREAM=http://user:pass@proxy.example.com:8080   # 可选，上游 HTTP(S) 代理
+# UPSTREAM_DOMAINS=google.com,github.com              # 可选，域名后缀列表：仅命中域名走 UPSTREAM，其余直连
 # UPSTREAM_INSECURE=true                              # 可选，上游为 https 时跳过证书校验
 ./mac-egress-proxy client -config client.env
 # 省略 -config 时依次尝试 MEP_CONFIG 环境变量、当前目录 client.env、可执行文件同目录 client.env
@@ -91,6 +114,7 @@ nohup ./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
 - 支持 `http://`、`https://`（不带 `://` 默认 `http://`），支持 `user:pass@` 上游 Basic 鉴权
 - `-upstream-insecure`：上游为 https 时跳过代理证书校验
 - 注意：所有目标（含 `:80`）均通过上游 `CONNECT <host:port>` 建立隧道；若上游代理禁止 `CONNECT *:80` 可能返回 `403`
+- 可选域名分流：配置 `-upstream-domains` 或 `client.env` 中的 `UPSTREAM_DOMAINS`（逗号/空白分隔，支持 `*.example.com` / `.example.com`）后，只有命中域名后缀的目标走 `UPSTREAM`，其余目标直接本机网络拨号；未配置该列表时维持原有行为（全部走上游）
 
 ### 使用 mepctl.sh 一键启停（推荐）
 
@@ -111,7 +135,7 @@ nohup ./mac-egress-proxy server -proxy-listen :8890 -tunnel-listen :8892 \
 
 - token 解析优先级：命令行参数 > 环境变量 `TOKEN`/`MEP_TOKEN` > token 文件；首次传入后自动写入 `0600` 权限的 token 文件，此后启动均走 `-token-file`
 - 其余配置优先级：命令行参数 > 外部环境变量 > 同目录 `mepctl.env`（`KEY=VALUE`，已 gitignore 不入库）> 本地保存文件/默认值
-- 常用配置项：`PROXY_LISTEN`、`TUNNEL_LISTEN`、`PROXY_AUTH`、`UPSTREAM`、`TLS`/`TLS_SELF_SIGNED`/`TLS_PIN`、`MAX_STREAMS`、`ALLOW_LOOPBACK`、`SESSION_POLICY`、`LOG_MAX_BYTES`（日志超过默认 10MB 自动轮转为 `.1`）
+- 常用配置项：`PROXY_LISTEN`、`TUNNEL_LISTEN`、`PROXY_AUTH`、`PROXY_TLS`/`PROXY_TLS_CERT`/`PROXY_TLS_KEY`、`UPSTREAM`、`UPSTREAM_DOMAINS`、`TLS`/`TLS_SELF_SIGNED`/`TLS_PIN`、`MAX_STREAMS`、`ALLOW_LOOPBACK`、`SESSION_POLICY`、`LOG_MAX_BYTES`（日志超过默认 10MB 自动轮转为 `.1`）
 - 已装 autostart 时进程由 launchd 托管：`stop` 会临时停用自启（下次登录自动恢复）；临时环境变量不会被 launchd 拉起的进程继承，需持久化请写入 `mepctl.env`
 
 ## 使用
